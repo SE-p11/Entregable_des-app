@@ -48,6 +48,17 @@ public class InformeController {
     private static final String PLANTILLA_MATERIAL = "plantillas/informe_afirmado_completo.docx";
     /** Modelo "cimentacion": estudio de mecánica de suelos con fines de cimentación (casa, puente...). */
     private static final String PLANTILLA_EMS = "plantillas/informe_cimentacion.docx";
+    /** Modelo "compresion": informe de ensayo de rotura de testigos de concreto. */
+    private static final String PLANTILLA_COMPRESION = "plantillas/informe_compresion.docx";
+    /** Modelo "mezcla": diseño de mezclas de concreto. */
+    private static final String PLANTILLA_MEZCLA = "plantillas/informe_mezcla.docx";
+
+    private static String plantillaDe(String modelo) {
+        if ("cimentacion".equalsIgnoreCase(modelo)) return PLANTILLA_EMS;
+        if ("compresion".equalsIgnoreCase(modelo)) return PLANTILLA_COMPRESION;
+        if ("mezcla".equalsIgnoreCase(modelo)) return PLANTILLA_MEZCLA;
+        return PLANTILLA_MATERIAL;
+    }
 
     private final LibreOfficeConverter conversor;
 
@@ -64,6 +75,7 @@ public class InformeController {
             @RequestParam(value = "curva", required = false) MultipartFile curva,
             @RequestParam(value = "anexo", required = false) List<MultipartFile> anexo,
             @RequestParam(value = "panel", required = false) List<MultipartFile> panel,
+            @RequestParam(value = "certificado", required = false) List<MultipartFile> certificado,
             @RequestParam(value = "panelDescripcion", required = false) List<String> panelDescripcion
     ) throws IOException {
 
@@ -73,7 +85,10 @@ public class InformeController {
         if (datos != null && !datos.isBlank()) {
             campos.putAll(decodificar(datos));
         }
-        Map<String, String> valores = valores(campos);
+        String modelo = campos.getOrDefault("modelo", "material").toLowerCase();
+        boolean generico = modelo.equals("compresion") || modelo.equals("mezcla");
+        Map<String, String> valores = generico ? valoresGenericos(campos) : valores(campos);
+        motorSecciones(campos, valores);
 
         List<Foto> fotosPanel = new ArrayList<>();
         if (panel != null) {
@@ -91,13 +106,22 @@ public class InformeController {
             }
         }
 
-        byte[] docx;
-        try (InputStream plantilla = new ClassPathResource("cimentacion".equalsIgnoreCase(campos.get("modelo")) ? PLANTILLA_EMS : PLANTILLA_MATERIAL).getInputStream()) {
-            docx = new InformeDocxBuilder().generar(plantilla, valores,
-                    foto(portada), foto(mapa), foto(curva), fotosAnexo, fotosPanel);
+        List<Foto> fotosCertificado = new ArrayList<>();
+        if (certificado != null) {
+            for (MultipartFile f : certificado) {
+                if (!f.isEmpty()) fotosCertificado.add(new Foto(f.getBytes(), ""));
+            }
         }
 
-        String nombre = "Informe_" + valores.getOrDefault("CANTERA", "afirmado").replaceAll("[^A-Za-z0-9_-]+", "_");
+        byte[] docx;
+        try (InputStream plantilla = new ClassPathResource(plantillaDe(modelo)).getInputStream()) {
+            InformeDocxBuilder builder = new InformeDocxBuilder().conCertificado(fotosCertificado);
+            if (modelo.equals("compresion")) builder.conRejillaPanel(2, 4);   // 8 fotos por página, sin descripción
+            docx = builder.generar(plantilla, valores, foto(portada), foto(mapa), foto(curva), fotosAnexo, fotosPanel);
+        }
+
+        String base = valores.getOrDefault("CANTERA", valores.getOrDefault("OBRA", modelo));
+        String nombre = "Informe_" + (base.length() > 40 ? base.substring(0, 40) : base).replaceAll("[^A-Za-z0-9_-]+", "_");
         boolean pdf = !"docx".equalsIgnoreCase(campos.getOrDefault("formato", "pdf"));
         byte[] salida = pdf ? convertirAPdf(docx) : docx;
 
@@ -139,6 +163,47 @@ public class InformeController {
 
     // ------------------------------------------------------------ valores
 
+    /**
+     * Informes con campos propios (compresión, mezcla): cada dato que envía la web se convierte en un marcador
+     * con el mismo nombre en MAYÚSCULAS_CON_GUION (fcLista => FC_LISTA) y, además, NOMBRE_UP en mayúsculas.
+     * Dentro de los textos TXT_* se reemplazan las claves {nombreDelCampo} por su valor.
+     */
+    private Map<String, String> valoresGenericos(Map<String, String> p) {
+        Map<String, String> v = new HashMap<>();
+        Map<String, String> claves = new HashMap<>();
+        for (Map.Entry<String, String> e : p.entrySet()) {
+            String k = e.getKey();
+            if (k.equals("datos") || k.equals("formato") || k.equals("modelo") || k.equals("orden")
+                    || k.startsWith("cus.") || k.startsWith("panelDesc")) continue;
+            String val = limpio(e.getValue());
+            String clave = k.replaceAll("([a-z0-9])([A-Z])", "$1_$2").toUpperCase(ES);
+            v.put(clave, val);
+            v.put(clave + "_UP", val.toUpperCase(ES));
+            claves.put("{" + k + "}", dato(val));
+        }
+        v.put("FECHA", fechaTexto(p.get("fecha"), "si".equalsIgnoreCase(p.get("fechaConDia"))));
+        for (Map.Entry<String, String> e : new ArrayList<>(v.entrySet())) {
+            if (!e.getKey().startsWith("TXT_")) continue;
+            String t = e.getValue();
+            for (Map.Entry<String, String> c : claves.entrySet()) t = t.replace(c.getKey(), c.getValue());
+            v.put(e.getKey(), t);
+        }
+        return v;
+    }
+
+    /** Orden de las secciones elegido por el usuario y secciones propias (ver InformeDocxBuilder). */
+    private void motorSecciones(Map<String, String> p, Map<String, String> v) {
+        String orden = p.get("orden");
+        if (orden == null || orden.isBlank()) return;
+        v.put("__ORDEN", orden);
+        for (String e : orden.split(",")) {
+            String id = e.split(":")[0].trim().toUpperCase(ES);
+            if (!id.startsWith("X")) continue;
+            v.put("CUS_" + id + "_T", mayus(p.get("cus." + id + ".t")));
+            v.put("CUS_" + id + "_TXT", limpio(p.get("cus." + id + ".txt")));
+        }
+    }
+
     private Map<String, String> valores(Map<String, String> p) {
         Map<String, String> v = new HashMap<>();
         String cantera = mayus(p.get("nombreProyecto"));
@@ -156,7 +221,7 @@ public class InformeController {
         v.put("PROVINCIA", mayus(p.get("provincia")));
         v.put("DEPARTAMENTO", mayus(p.get("departamento")));
         v.put("CIUDAD", capitalizar(p.get("departamento")));
-        v.put("FECHA", fechaTexto(p.get("fecha")));
+        v.put("FECHA", fechaTexto(p.get("fecha"), "si".equalsIgnoreCase(p.get("fechaConDia"))));
 
         // ubicación de la cantera
         v.put("CANT_DEPARTAMENTO", limpio(p.get("cantDepartamento")));
@@ -261,13 +326,14 @@ public class InformeController {
         return limpio(s).replaceAll("^[\"“”]+|[\"“”]+$", "").trim();
     }
 
-    /** "2026-05-20" -> "Mayo del 2026" */
-    private static String fechaTexto(String iso) {
+    /** "2026-05-20" -> "Mayo del 2026" (sin día) o "20 de Mayo del 2026" (con día). */
+    private static String fechaTexto(String iso, boolean conDia) {
         if (iso == null || iso.isBlank()) return "";
         try {
             LocalDate d = LocalDate.parse(iso.trim());
             String mes = d.getMonth().getDisplayName(TextStyle.FULL, ES);
-            return Character.toUpperCase(mes.charAt(0)) + mes.substring(1) + " del " + d.getYear();
+            String base = Character.toUpperCase(mes.charAt(0)) + mes.substring(1) + " del " + d.getYear();
+            return conDia ? d.getDayOfMonth() + " de " + base : base;
         } catch (Exception e) {
             return iso;
         }
