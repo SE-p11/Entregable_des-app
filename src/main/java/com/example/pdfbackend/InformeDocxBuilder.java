@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,21 @@ public class InformeDocxBuilder {
     private String relsXml;
     private String contentTypes;
     private int contadorFotos = 0;
+    private int rejillaColumnas = 0, rejillaFilas = 0;
+    private List<Foto> certificado = List.of();
+
+    /** Panel fotográfico en cuadrícula (p. ej. 2 columnas x 4 filas por página, sin descripciones). */
+    public InformeDocxBuilder conRejillaPanel(int columnas, int filas) {
+        this.rejillaColumnas = columnas;
+        this.rejillaFilas = filas;
+        return this;
+    }
+
+    /** Imágenes del certificado de calibración (una por página). */
+    public InformeDocxBuilder conCertificado(List<Foto> fotos) {
+        this.certificado = fotos == null ? List.of() : fotos;
+        return this;
+    }
 
     public byte[] generar(InputStream plantilla,
                           Map<String, String> valores,
@@ -65,7 +81,15 @@ public class InformeDocxBuilder {
                 bloqueAnexo(anexoLab));
         documentXml = documentXml.replace(
                 "<w:p><w:r><w:t>{{PANEL_FOTOGRAFICO}}</w:t></w:r></w:p>",
-                bloquePanel(panel));
+                rejillaColumnas > 0 ? bloqueRejilla(panel) : bloquePanel(panel));
+        documentXml = documentXml.replace(
+                "<w:p><w:r><w:t>{{CERTIFICADO}}</w:t></w:r></w:p>",
+                bloqueAnexo(certificado));
+
+        // 2b) secciones: orden, eliminación, secciones propias, índice y numeración de tablas
+        repetir(valores);
+        ordenarSecciones(valores);
+        numerarTablas();
 
         // 3) bloques de texto de varias líneas: cada línea = un párrafo con el formato del original
         quitarFilasOpcionales(valores);
@@ -82,6 +106,155 @@ public class InformeDocxBuilder {
         documentXml = sb.toString();
 
         return empaquetar();
+    }
+
+    // ------------------------------------------------------------------ repeticiones
+
+    /** Reemplaza {{ID_X}} por el valor del elemento i (clave IDi_X) y quita los marcadores de repetición. */
+    private String elemento(String xml, String id, int i, Map<String, String> v) {
+        Matcher m = Pattern.compile("\\{\\{" + id + "_([A-Z0-9_]+)}}").matcher(xml);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            m.appendReplacement(sb, Matcher.quoteReplacement(aXml(v.getOrDefault(id + i + "_" + m.group(1), ""))));
+        }
+        m.appendTail(sb);
+        return sb.toString().replace("{{RP_" + id + "}}", "").replace("{{ROW_" + id + "}}", "");
+    }
+
+    private String repetido(String xml, String id, Map<String, String> v) {
+        int n = 0;
+        try { n = Integer.parseInt(v.getOrDefault("N_" + id, "0").trim()); } catch (NumberFormatException ignored) { }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) sb.append(elemento(xml, id, i, v));
+        return sb.toString();
+    }
+
+    /**
+     * Repite contenido según una lista (por ejemplo, un diseño de concreto por cada f'c):
+     *  - bloque entre {{REP_INI_ID}} y {{REP_FIN_ID}}, - fila de tabla con {{ROW_ID}}, - párrafo con {{RP_ID}}.
+     * La cantidad sale de N_ID y cada dato de IDi_CAMPO (i = 0, 1, 2...).
+     */
+    private void repetir(Map<String, String> v) {
+        Matcher m = Pattern.compile("<w:p><w:r><w:t>\\{\\{REP_INI_([A-Z0-9]+)}}</w:t></w:r></w:p>").matcher(documentXml);
+        while (m.find()) {
+            String id = m.group(1);
+            String fin = "<w:p><w:r><w:t>{{REP_FIN_" + id + "}}</w:t></w:r></w:p>";
+            int f = documentXml.indexOf(fin, m.end());
+            if (f < 0) break;
+            String bloque = documentXml.substring(m.end(), f);
+            documentXml = documentXml.substring(0, m.start()) + repetido(bloque, id, v) + documentXml.substring(f + fin.length());
+            m = Pattern.compile("<w:p><w:r><w:t>\\{\\{REP_INI_([A-Z0-9]+)}}</w:t></w:r></w:p>").matcher(documentXml);
+        }
+        for (String tipo : new String[]{"ROW", "RP"}) {
+            Matcher mm;
+            while ((mm = Pattern.compile("\\{\\{" + tipo + "_([A-Z0-9]+)}}").matcher(documentXml)).find()) {
+                String id = mm.group(1);
+                String marcador = "{{" + tipo + "_" + id + "}}";
+                int idx = documentXml.indexOf(marcador);
+                int ini, fin;
+                if (tipo.equals("ROW")) {
+                    ini = Math.max(documentXml.lastIndexOf("<w:tr>", idx), documentXml.lastIndexOf("<w:tr ", idx));
+                    fin = documentXml.indexOf("</w:tr>", idx) + "</w:tr>".length();
+                } else {
+                    ini = Math.max(documentXml.lastIndexOf("<w:p>", idx), documentXml.lastIndexOf("<w:p ", idx));
+                    fin = documentXml.indexOf("</w:p>", idx) + "</w:p>".length();
+                }
+                String trozo = documentXml.substring(ini, fin).replaceAll("\\s+w14:(?:paraId|textId)=\"[^\"]*\"", "");
+                documentXml = documentXml.substring(0, ini) + repetido(trozo, id, v) + documentXml.substring(fin);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ secciones
+
+    private static final Pattern SEC_INI = Pattern.compile("<w:p><w:r><w:t>\\{\\{SEC_INI_([A-Z0-9_]+)}}</w:t></w:r></w:p>");
+
+    /** Quita del documento el párrafo que contiene el marcador y devuelve su XML (o null si no existe). */
+    private String extraerParrafo(String marcador, String reemplazo) {
+        int idx = documentXml.indexOf(marcador);
+        if (idx < 0) return null;
+        int ini = Math.max(documentXml.lastIndexOf("<w:p>", idx), documentXml.lastIndexOf("<w:p ", idx));
+        int fin = documentXml.indexOf("</w:p>", idx) + "</w:p>".length();
+        String p = documentXml.substring(ini, fin).replaceAll("\\s+w14:(?:paraId|textId)=\"[^\"]*\"", "");
+        documentXml = documentXml.substring(0, ini) + reemplazo + documentXml.substring(fin);
+        return p;
+    }
+
+    /**
+     * Las secciones de la plantilla están entre {{SEC_INI_ID}} y {{SEC_FIN_ID}}. El usuario decide el orden
+     * (valor __ORDEN = "ID:nivel,ID:nivel,...") y qué secciones se eliminan (las que no aparecen).
+     * También puede agregar secciones propias (ID que empieza con X). El índice se arma solo.
+     */
+    private void ordenarSecciones(Map<String, String> valores) {
+        // prototipos (se sacan primero para que no afecten las posiciones)
+        String[] idx = new String[4], tit = new String[4];
+        idx[1] = extraerParrafo("{{IDX_PROTO_1}}", "@@INDICE@@");
+        for (int n = 2; n <= 3; n++) idx[n] = extraerParrafo("{{IDX_PROTO_" + n + "}}", "");
+        for (int n = 1; n <= 3; n++) tit[n] = extraerParrafo("{{PROTO_H_" + n + "}}", "");
+        String protoTxt = extraerParrafo("{{PROTO_TXT}}", "");
+
+        Matcher m = SEC_INI.matcher(documentXml);
+        Map<String, String> trozos = new LinkedHashMap<>();
+        int regionIni = -1, regionFin = -1;
+        while (m.find()) {
+            String id = m.group(1);
+            String fin = "<w:p><w:r><w:t>{{SEC_FIN_" + id + "}}</w:t></w:r></w:p>";
+            int f = documentXml.indexOf(fin, m.end());
+            if (f < 0) continue;
+            trozos.put(id, documentXml.substring(m.end(), f));
+            if (regionIni < 0) regionIni = m.start();
+            regionFin = f + fin.length();
+        }
+        if (trozos.isEmpty()) {
+            documentXml = documentXml.replace("@@INDICE@@", "");
+            return;
+        }
+
+        List<String[]> orden = new ArrayList<>();
+        String pedido = valores.getOrDefault("__ORDEN", "");
+        if (pedido.isBlank()) {
+            for (String id : trozos.keySet()) orden.add(new String[]{id, "1"});
+        } else {
+            for (String e : pedido.split(",")) {
+                String[] p = e.trim().split(":");
+                if (!p[0].isBlank()) orden.add(new String[]{p[0].trim().toUpperCase(), p.length > 1 ? p[1].trim() : "1"});
+            }
+        }
+
+        StringBuilder cuerpo = new StringBuilder(), indice = new StringBuilder();
+        for (String[] e : orden) {
+            String id = e[0];
+            int nivel = Math.max(1, Math.min(3, e[1].matches("\\d") ? Integer.parseInt(e[1]) : 1));
+            boolean propia = id.startsWith("X") && !trozos.containsKey(id);
+            if (!propia && !trozos.containsKey(id)) continue;                  // id desconocido: se ignora
+            String titulo = propia ? valores.getOrDefault("CUS_" + id + "_T", "") : valores.getOrDefault("T_" + id, "");
+            if (idx[nivel] != null) indice.append(idx[nivel].replace("{{IDX_PROTO_" + nivel + "}}", aXml(titulo)));
+            if (!propia) {
+                cuerpo.append(trozos.get(id));
+            } else if (tit[nivel] != null && protoTxt != null) {
+                cuerpo.append(tit[nivel].replace("{{PROTO_H_" + nivel + "}}", aXml(titulo)));
+                for (String linea : valores.getOrDefault("CUS_" + id + "_TXT", "").split("\\R")) {
+                    if (linea.isBlank()) continue;
+                    cuerpo.append(protoTxt.replace("{{PROTO_TXT}}", aXml(linea.trim().replace("{{", "{ {"))));
+                }
+            }
+        }
+        documentXml = documentXml.substring(0, regionIni) + cuerpo + documentXml.substring(regionFin);
+        documentXml = documentXml.replace("@@INDICE@@", indice.toString());
+    }
+
+    /** {{TBL_ID}} => número de tabla según el orden final del documento (01, 02, ...). */
+    private void numerarTablas() {
+        Matcher m = Pattern.compile("\\{\\{TBL_([A-Z0-9_]+)}}").matcher(documentXml);
+        Map<String, Integer> nums = new LinkedHashMap<>();
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            Integer n = nums.get(m.group(1));
+            if (n == null) { n = nums.size() + 1; nums.put(m.group(1), n); }
+            m.appendReplacement(sb, String.format("%02d", n));
+        }
+        m.appendTail(sb);
+        documentXml = sb.toString();
     }
 
     // ------------------------------------------------------------------ filas opcionales
@@ -315,6 +488,39 @@ public class InformeDocxBuilder {
             boolean finDePagina = (i % 2 == 1) && i < fotos.size() - 1;
             if (finDePagina) sb.append(SALTO);
         }
+        return sb.toString();
+    }
+
+    /** Fotos en cuadrícula: columnas x filas por página, centradas y sin descripción. */
+    private String bloqueRejilla(List<Foto> fotos) throws IOException {
+        if (fotos == null || fotos.isEmpty()) return "";
+        int porPagina = rejillaColumnas * rejillaFilas;
+        long anchoCelda = 15L * 567 / rejillaColumnas;                       // 15 cm útiles, en twips (1 cm = 567)
+        StringBuilder sb = new StringBuilder();
+        for (int ini = 0; ini < fotos.size(); ini += porPagina) {
+            sb.append(SALTO);                                               // cada página de fotos empieza en hoja nueva
+            sb.append("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:jc w:val=\"center\"/></w:tblPr><w:tblGrid>");
+            for (int c = 0; c < rejillaColumnas; c++) sb.append("<w:gridCol w:w=\"").append(anchoCelda).append("\"/>");
+            sb.append("</w:tblGrid>");
+            for (int f = 0; f < rejillaFilas; f++) {
+                if (ini + f * rejillaColumnas >= fotos.size()) break;
+                sb.append("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
+                for (int c = 0; c < rejillaColumnas; c++) {
+                    int k = ini + f * rejillaColumnas + c;
+                    sb.append("<w:tc><w:tcPr><w:tcW w:w=\"").append(anchoCelda).append("\" w:type=\"dxa\"/></w:tcPr>");
+                    if (k < fotos.size()) {
+                        long[] wh = encajar(dimensiones(fotos.get(k).datos()), 2_520_000L, 1_944_000L);   // 7.0 x 5.4 cm
+                        sb.append(parrafoImagen(registrarFoto(fotos.get(k)), wh, 60));
+                    } else {
+                        sb.append("<w:p/>");
+                    }
+                    sb.append("</w:tc>");
+                }
+                sb.append("</w:tr>");
+            }
+            sb.append("</w:tbl>");
+        }
+        sb.append("<w:p/>");
         return sb.toString();
     }
 
